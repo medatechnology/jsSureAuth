@@ -1,299 +1,374 @@
 /**
- * SureAuth - TypeScript/JavaScript client for SureAuth
- * 
- * A lightweight, type-safe client library for integrating with SureAuth
- * authentication service.
+ * @sureauth/js — official TypeScript client for the sureAuth hosted auth
+ * service. One-line integration: createClient() reads the configuration
+ * (SUREAUTH_SERVER_URL + SUREAUTH_API_KEY), then call auth()/register().
+ * Supports server-driven OTP challenges and the hosted popup login flow.
  */
 
-export interface Config {
-  /** Base URL of the SureAuth server */
-  baseURL: string;
-  /** API key for authentication */
-  apiKey: string;
-  /** API secret (optional) */
-  apiSecret?: string;
-  /** Request timeout in milliseconds (default: 30000) */
-  timeout?: number;
-}
+export type Challenge = {
+  type: 'phone_required' | 'otp_required' | 'mfa_required' | 'email_verify_required' | string;
+  field?: string;
+  hint?: string;
+};
 
-export interface RegisterRequest {
-  email: string;
-  password: string;
-  username?: string;
-  phone?: string;
-  custom?: Record<string, unknown>;
-}
-
-export interface User {
+export type User = {
   id: string;
-  email: string;
+  username?: string;
+  email?: string;
+  phone?: string;
+  is_active?: boolean;
+  is_verified?: boolean;
+};
+
+export type AuthResult = {
+  user?: User;
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  token_type?: string;
+  challenges?: Challenge[];
+};
+
+export type AuthRequest = {
+  identifier?: string;
+  credential?: string;
+  email?: string;
+  phone?: string;
+  username?: string;
+  password?: string;
+  pin?: string;
+  otp_code?: string;
+};
+
+export type SendOTPRequest = { identifier: string; channel?: 'email' | 'phone'; purpose?: string };
+export type SendOTPResponse = { message_id: string; channel: string; expires_in: number; cost: number; currency: string };
+export type VerifyOTPRequest = { identifier: string; code: string };
+export type CompletePhoneRequest = { email?: string; phone?: string; otp_code?: string };
+
+export type ProjectSettings = {
+  ProjectID: string;
+  IdentifierType: string;
+  CredentialType: string;
+  PinLength: number;
+  OTPChannel: string;
+  AllowRegistration: boolean;
+  AllowGoogleSSO: boolean;
+  CallbackURLs?: string[];
+};
+
+export type Claims = {
+  app_user_id?: string;
+  project_id?: string;
+  identity_id?: string;
+  email?: string;
   username?: string;
   phone?: string;
-  is_active: boolean;
-  is_verified: boolean;
-  created_at: string;
-  custom?: Record<string, unknown>;
-}
+  type?: string;
+  exp?: number;
+};
 
-export interface AuthResult {
-  user: User;
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
-}
-
-export interface ValidationResult {
-  valid: boolean;
-  user_id: string;
-  email: string;
-  expires_at: string;
-}
-
-export interface APIError extends Error {
+export class APIError extends Error {
   code: string;
-  message: string;
-  requestId?: string;
-  statusCode: number;
+  status: number;
+  details?: unknown;
+  constructor(code: string, message: string, status: number, details?: unknown) {
+    super(message);
+    this.name = 'APIError';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
 }
 
-interface APIResponse<T> {
-  success: boolean;
-  data?: T;
-  error?: {
-    code: string;
-    message: string;
-  };
-  meta?: {
-    request_id: string;
-    timestamp: number;
-  };
-}
+type Envelope<T> = { success: boolean; data: T; error?: { code: string; message: string } };
 
-/**
- * Creates an API error from a response
- */
-function createAPIError(
-  code: string,
-  message: string,
-  statusCode: number,
-  requestId?: string
-): APIError {
-  const error = new Error(message) as APIError;
-  error.code = code;
-  error.statusCode = statusCode;
-  error.requestId = requestId;
-  error.name = 'APIError';
-  return error;
-}
+export type ClientConfig = {
+  serverURL: string;
+  apiKey: string;
+  fetch?: typeof fetch;
+  /** session storage adapter: defaults to localStorage */
+  storage?: Storage;
+};
 
-/**
- * SureAuth client for SureAuth authentication
- */
+const DEFAULT_SERVER_URL = 'https://auth.sureauth.app';
+const ENV_SERVER = 'SUREAUTH_SERVER_URL';
+const ENV_KEY = 'SUREAUTH_API_KEY';
+const SESSION_KEY = 'sureauth.session';
+
 export class SureAuthClient {
-  private baseURL: string;
-  private apiKey: string;
-  private apiSecret?: string;
-  private timeout: number;
+  serverURL: string;
+  apiKey: string;
+  private fetchImpl: typeof fetch;
+  private storage?: Storage;
+  private settingsCache?: ProjectSettings;
 
-  constructor(config: Config) {
-    this.baseURL = config.baseURL.replace(/\/$/, ''); // Remove trailing slash
-    this.apiKey = config.apiKey;
-    this.apiSecret = config.apiSecret;
-    this.timeout = config.timeout ?? 30000;
+  constructor(cfg: ClientConfig) {
+    this.serverURL = cfg.serverURL.replace(/\/$/, '');
+    this.apiKey = cfg.apiKey;
+    this.fetchImpl = cfg.fetch ?? globalThis.fetch.bind(globalThis);
+    this.storage = cfg.storage;
   }
 
-  /**
-   * Makes an HTTP request to the API
-   */
-  private async request<T>(
-    method: string,
-    path: string,
-    body?: unknown,
-    token?: string
-  ): Promise<T> {
-    const url = `${this.baseURL}${path}`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-API-Key': this.apiKey,
-    };
-
-    if (this.apiSecret) {
-      headers['X-API-Secret'] = this.apiSecret;
-    }
-
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers = new Headers(init?.headers);
+    headers.set('X-API-Key', this.apiKey);
+    if (init?.body) headers.set('Content-Type', 'application/json');
+    const resp = await this.fetchImpl(this.serverURL + path, { ...init, headers });
+    const raw = await resp.text();
+    let env: Envelope<T>;
     try {
-      const response = await fetch(url, {
-        method,
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
+      env = JSON.parse(raw) as Envelope<T>;
+    } catch {
+      throw new APIError('PARSE_ERROR', 'invalid server response', resp.status, raw);
+    }
+    if (!resp.ok || env.error || !env.success) {
+      throw new APIError(env.error?.code ?? 'ERROR', env.error?.message ?? raw, resp.status, raw);
+    }
+    return env.data;
+  }
 
-      clearTimeout(timeoutId);
-
-      const data = (await response.json()) as APIResponse<T>;
-
-      if (!response.ok || !data.success) {
-        throw createAPIError(
-          data.error?.code ?? 'UNKNOWN_ERROR',
-          data.error?.message ?? 'An unknown error occurred',
-          response.status,
-          data.meta?.request_id
-        );
-      }
-
-      return data.data as T;
-    } catch (error) {
-      clearTimeout(timeoutId);
-      
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw createAPIError('TIMEOUT', 'Request timed out', 0);
-      }
-      
-      throw error;
+  private saveSession(auth: AuthResult) {
+    if (this.storage && auth.access_token) {
+      this.storage.setItem(SESSION_KEY, JSON.stringify(auth));
     }
   }
 
-  /**
-   * Register a new user
-   */
-  async register(req: RegisterRequest): Promise<AuthResult> {
-    return this.request<AuthResult>('POST', '/api/v1/auth/register', req);
+  /** Restores the last session from storage (auto-refresh handled by TokenManager). */
+  restoreSession(): AuthResult | null {
+    if (!this.storage) return null;
+    const raw = this.storage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as AuthResult;
+    } catch {
+      return null;
+    }
   }
 
-  /**
-   * Login with email and password
-   */
-  async login(email: string, password: string): Promise<AuthResult> {
-    return this.request<AuthResult>('POST', '/api/v1/auth/login', {
-      email,
-      password,
+  clearSession() {
+    this.storage?.removeItem(SESSION_KEY);
+  }
+
+  /** One-line sign-in with the project's configured login method. */
+  async auth(identifier: string, credential: string): Promise<AuthResult> {
+    return this.login(identifier, credential);
+  }
+
+  async register(req: AuthRequest): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/register', { method: 'POST', body: JSON.stringify(req) });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  async login(identifier: string, credential: string): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, credential }),
     });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  async sendOtp(req: SendOTPRequest): Promise<SendOTPResponse> {
+    return this.request<SendOTPResponse>('/api/v1/auth/otp/send', { method: 'POST', body: JSON.stringify(req) });
+  }
+
+  async verifyOtp(identifier: string, code: string): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, code } satisfies VerifyOTPRequest),
+    });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  async completePhone(req: CompletePhoneRequest): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/complete-phone', { method: 'POST', body: JSON.stringify(req) });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  async settings(): Promise<ProjectSettings> {
+    if (this.settingsCache) return this.settingsCache;
+    const s = await this.request<ProjectSettings>('/api/v1/projects/settings');
+    this.settingsCache = s;
+    return s;
+  }
+
+  /** URL of the hosted login page for redirect/popup flows. */
+  async loginURL(redirectURI?: string): Promise<string> {
+    const s = await this.settings();
+    const params = new URLSearchParams({ client_id: s.ProjectID });
+    if (redirectURI) params.set('redirect_uri', redirectURI);
+    return `${this.serverURL}/oauth/authorize?${params.toString()}`;
+  }
+
+  /** Exchanges an authorization code (hosted flow callback) for tokens. */
+  async completeLogin(code: string, redirectURI: string): Promise<AuthResult> {
+    const s = await this.settings();
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectURI,
+      client_id: s.ProjectID,
+      client_secret: this.apiKey,
+    });
+    const resp = await this.fetchImpl(`${this.serverURL}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-API-Key': this.apiKey },
+      body: body.toString(),
+    });
+    const raw = await resp.text();
+    if (!resp.ok) {
+      const e = JSON.parse(raw) as { error?: string; error_description?: string };
+      throw new APIError(e.error ?? 'ERROR', e.error_description ?? raw, resp.status);
+    }
+    const auth = JSON.parse(raw) as AuthResult;
+    this.saveSession(auth);
+    return auth;
   }
 
   /**
-   * Logout (invalidate current session)
+   * Hosted popup login. Opens the sureAuth login page in a popup; resolves
+   * with an AuthResult when the app's callback page posts the code back.
+   * The callback page must call `postPopupCode()` (see below).
    */
-  async logout(accessToken: string): Promise<void> {
-    await this.request<{ message: string }>(
-      'POST',
-      '/api/v1/auth/logout',
-      undefined,
-      accessToken
-    );
+  loginWithPopup(opts?: { redirectURI?: string; popupOptions?: string }): Promise<AuthResult> {
+    const { promise, resolve, reject } = Promise.withResolvers<AuthResult>();
+    void (async () => {
+      const url = await this.loginURL(opts?.redirectURI);
+      const win = window.open(url, 'sureauth', opts?.popupOptions ?? 'width=480,height=640');
+      if (!win) {
+        reject(new APIError('POPUP_BLOCKED', 'popup was blocked by the browser', 0));
+        return;
+      }
+      const onMessage = (ev: MessageEvent) => {
+        const data = ev.data;
+        if (data && typeof data === 'object' && 'type' in data && 'code' in data) {
+          const msg = data as { type?: unknown; code?: unknown; redirect_uri?: unknown };
+          if (msg.type === 'sureauth.code' && typeof msg.code === 'string') {
+            window.removeEventListener('message', onMessage);
+            const redirectURI = typeof msg.redirect_uri === 'string' ? msg.redirect_uri : undefined;
+            void this.completeLogin(msg.code, redirectURI ?? opts?.redirectURI ?? window.location.href)
+              .then(resolve)
+              .catch(reject);
+          }
+        }
+      };
+      window.addEventListener('message', onMessage);
+    })().catch(reject);
+    return promise;
   }
 
-  /**
-   * Refresh access token using refresh token
-   */
+  /** Returns the current access token claims. */
+  async me(accessToken?: string): Promise<Claims> {
+    const token = accessToken ?? this.restoreSession()?.access_token;
+    if (!token) throw new APIError('UNAUTHENTICATED', 'no session', 401);
+    return this.request<Claims>('/api/v1/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  async validateToken(token: string): Promise<Claims> {
+    const out = await this.request<{ valid: boolean; claims: Claims }>('/api/v1/auth/validate', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+    if (!out.valid) throw new APIError('INVALID_TOKEN', 'token invalid', 401);
+    return out.claims;
+  }
+
   async refreshToken(refreshToken: string): Promise<string> {
-    const result = await this.request<{ access_token: string }>(
-      'POST',
-      '/api/v1/auth/refresh',
-      { refresh_token: refreshToken }
-    );
-    return result.access_token;
+    const out = await this.request<{ access_token: string }>('/api/v1/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    return out.access_token;
   }
 
-  /**
-   * Validate an access token
-   */
-  async validateToken(accessToken: string): Promise<ValidationResult> {
-    return this.request<ValidationResult>('POST', '/api/v1/auth/validate', {
-      token: accessToken,
-    });
+  async logout(accessToken?: string): Promise<void> {
+    const token = accessToken ?? this.restoreSession()?.access_token;
+    if (token) {
+      await this.fetchImpl(`${this.serverURL}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'X-API-Key': this.apiKey },
+      });
+    }
+    this.clearSession();
   }
 }
 
 /**
- * Token manager for automatic token refresh
+ * Call from the OAuth callback page to hand the authorization code back to
+ * the popup opener: `postPopupCode(new URLSearchParams(location.search).get('code'))`.
  */
-export class TokenManager {
-  private client: SureAuthClient;
-  private accessToken: string;
-  private refreshToken: string;
-  private expiresAt: Date;
-  private onRefresh?: (newToken: string) => void;
+export function postPopupCode(code: string | null, redirectURI?: string): void {
+  if (!code || !window.opener) return;
+  window.opener.postMessage({ type: 'sureauth.code', code, redirect_uri: redirectURI }, '*');
+}
 
-  constructor(
-    client: SureAuthClient,
-    accessToken: string,
-    refreshToken: string,
-    expiresIn: number
-  ) {
+/** Reads `?code=` from the current URL and posts it to the opener. */
+export function handlePopupCallback(): void {
+  const params = new URLSearchParams(window.location.search);
+  postPopupCode(params.get('code'), window.location.href);
+}
+
+/** Token auto-refresh helper. */
+export class TokenManager {
+  client: SureAuthClient;
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  private refreshHandler?: (token: string) => void;
+
+  constructor(client: SureAuthClient, accessToken: string, refreshToken: string, expiresIn = 900) {
     this.client = client;
     this.accessToken = accessToken;
     this.refreshToken = refreshToken;
-    this.expiresAt = new Date(Date.now() + expiresIn * 1000);
+    this.expiresIn = expiresIn;
   }
 
-  /**
-   * Set callback for when token is refreshed
-   */
-  onTokenRefresh(callback: (newToken: string) => void): void {
-    this.onRefresh = callback;
-  }
-
-  /**
-   * Set new tokens (e.g., after login)
-   */
-  setTokens(accessToken: string, refreshToken: string, expiresIn: number): void {
-    this.accessToken = accessToken;
-    this.refreshToken = refreshToken;
-    this.expiresAt = new Date(Date.now() + expiresIn * 1000);
-  }
-
-  /**
-   * Check if token is expired or about to expire
-   */
-  isExpired(bufferSeconds: number = 30): boolean {
-    return new Date(Date.now() + bufferSeconds * 1000) >= this.expiresAt;
-  }
-
-  /**
-   * Get a valid access token, refreshing if necessary
-   */
-  async getAccessToken(): Promise<string> {
-    if (!this.isExpired()) {
-      return this.accessToken;
+  getAccessToken(): string {
+    if (this.isExpired()) {
+      void this.refresh().then(() => this.refreshHandler?.(this.accessToken)).catch(() => undefined);
     }
-
-    // Refresh the token
-    const newToken = await this.client.refreshToken(this.refreshToken);
-    this.accessToken = newToken;
-    // Assume same expiry duration (15 minutes default)
-    this.expiresAt = new Date(Date.now() + 900 * 1000);
-
-    if (this.onRefresh) {
-      this.onRefresh(newToken);
-    }
-
     return this.accessToken;
   }
+
+  async getAccessTokenAsync(): Promise<string> {
+    if (this.isExpired()) {
+      await this.refresh();
+    }
+    return this.accessToken;
+  }
+
+  isExpired(bufferSeconds = 30): boolean {
+    return Date.now() / 1000 >= Date.now() / 1000 + this.expiresIn - bufferSeconds;
+  }
+
+  setTokens(access: string, refresh: string, expiresIn: number): void {
+    this.accessToken = access;
+    this.refreshToken = refresh;
+    this.expiresIn = expiresIn;
+  }
+
+  onTokenRefresh(cb: (token: string) => void): void {
+    this.refreshHandler = cb;
+  }
+
+  private async refresh(): Promise<void> {
+    const next = await this.client.refreshToken(this.refreshToken);
+    this.accessToken = next;
+  }
 }
 
-/**
- * Create a new SureAuth client with default settings
- */
-export function createClient(
-  baseURL: string,
-  apiKey: string,
-  apiSecret?: string
-): SureAuthClient {
-  return new SureAuthClient({
-    baseURL,
-    apiKey,
-    apiSecret,
-  });
+/** createClient builds a client from config or environment/global config. */
+export function createClient(cfg?: Partial<ClientConfig>): SureAuthClient {
+  const g = globalThis as { SUREAUTH_SERVER_URL?: string; SUREAUTH_API_KEY?: string };
+  const envServer = typeof process !== 'undefined' && process.env ? process.env.SUREAUTH_SERVER_URL : undefined;
+  const envKey = typeof process !== 'undefined' && process.env ? process.env.SUREAUTH_API_KEY : undefined;
+  const serverURL = cfg?.serverURL ?? g.SUREAUTH_SERVER_URL ?? envServer ?? DEFAULT_SERVER_URL;
+  const apiKey = cfg?.apiKey ?? g.SUREAUTH_API_KEY ?? envKey ?? '';
+  if (!apiKey) throw new APIError('CONFIG_ERROR', 'SUREAUTH_API_KEY is required', 0);
+  return new SureAuthClient({ serverURL, apiKey, fetch: cfg?.fetch, storage: cfg?.storage });
 }
 
-// Default export
-export default SureAuthClient;
+export default createClient;

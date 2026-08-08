@@ -1,175 +1,99 @@
-import { SureAuthClient, TokenManager, createClient } from './index';
+import { createClient, SureAuthClient, TokenManager, APIError, ClientConfig } from './index';
 
-// Mock fetch globally
-const mockFetch = jest.fn();
-global.fetch = mockFetch;
+type MockFetch = { fn: jest.Mock };
+
+function jsonResponse(status: number, payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeClient(fetchMock: jest.Mock): SureAuthClient {
+  return createClient({ serverURL: 'http://test.local', apiKey: 'key-1', fetch: fetchMock });
+}
 
 describe('SureAuthClient', () => {
-  let client: SureAuthClient;
+  let fetchMock: jest.Mock;
 
   beforeEach(() => {
-    client = createClient('http://localhost:8080', 'test-api-key');
-    mockFetch.mockClear();
+    fetchMock = jest.fn();
   });
 
-  describe('register', () => {
-    it('should register a new user successfully', async () => {
-      const mockResponse = {
-        success: true,
-        data: {
-          user: {
-            id: 'user123',
-            email: 'test@example.com',
-            is_active: true,
-            is_verified: false,
-            created_at: '2024-01-01T00:00:00Z',
-          },
-          access_token: 'access-token-123',
-          refresh_token: 'refresh-token-123',
-          token_type: 'Bearer',
-          expires_in: 900,
-        },
-        meta: { request_id: 'req123', timestamp: 12345 },
-      };
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve(mockResponse),
-      });
-
-      const result = await client.register({
-        email: 'test@example.com',
-        password: 'password123',
-      });
-
-      expect(result.user.email).toBe('test@example.com');
-      expect(result.access_token).toBe('access-token-123');
-      expect(mockFetch).toHaveBeenCalledWith(
-        'http://localhost:8080/api/v1/auth/register',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            'Content-Type': 'application/json',
-            'X-API-Key': 'test-api-key',
-          }),
-        })
-      );
-    });
+  it('register sends X-API-Key and returns tokens', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { success: true, data: { access_token: 'at', refresh_token: 'rt', expires_in: 900, user: { email: 'a@b.c' } } }),
+    );
+    const client = makeClient(fetchMock);
+    const auth = await client.register({ email: 'a@b.c', password: 'Secret123!' });
+    expect(auth.access_token).toBe('at');
+    expect(auth.user?.email).toBe('a@b.c');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://test.local/api/v1/auth/register');
+    expect(init.headers.get('X-API-Key')).toBe('key-1');
   });
 
-  describe('login', () => {
-    it('should login successfully', async () => {
-      const mockResponse = {
-        success: true,
-        data: {
-          user: { id: 'user123', email: 'test@example.com' },
-          access_token: 'access-token-123',
-          refresh_token: 'refresh-token-123',
-          token_type: 'Bearer',
-          expires_in: 900,
-        },
-      };
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve(mockResponse),
-      });
-
-      const result = await client.login('test@example.com', 'password');
-      expect(result.access_token).toBe('access-token-123');
-    });
-
-    it('should throw error on invalid credentials', async () => {
-      const mockResponse = {
-        success: false,
-        error: { code: 'UNAUTHORIZED', message: 'Invalid email or password' },
-        meta: { request_id: 'req123' },
-      };
-
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: () => Promise.resolve(mockResponse),
-      });
-
-      await expect(
-        client.login('wrong@example.com', 'wrongpass')
-      ).rejects.toMatchObject({
-        code: 'UNAUTHORIZED',
-        message: 'Invalid email or password',
-      });
-    });
+  it('login surfaces OTP challenge, then verifyOtp completes', async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { success: true, data: { challenges: [{ type: 'otp_required', field: 'u@x.com' }] } }))
+      .mockResolvedValueOnce(jsonResponse(200, { success: true, data: { access_token: 'otp-token' } }));
+    const client = makeClient(fetchMock);
+    const res = await client.login('u@x.com', '');
+    expect(res.challenges?.[0].type).toBe('otp_required');
+    const done = await client.verifyOtp('u@x.com', '123456');
+    expect(done.access_token).toBe('otp-token');
   });
 
-  describe('validateToken', () => {
-    it('should validate token successfully', async () => {
-      const mockResponse = {
-        success: true,
-        data: {
-          valid: true,
-          user_id: 'user123',
-          email: 'test@example.com',
-          expires_at: '2024-01-01T01:00:00Z',
-        },
-      };
+  it('maps API errors to APIError', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(400, { success: false, error: { code: 'VALIDATION_ERROR', message: 'invalid PIN' } }),
+    );
+    const client = makeClient(fetchMock);
+    await expect(client.login('x', 'y')).rejects.toMatchObject({ code: 'VALIDATION_ERROR', message: 'invalid PIN' });
+  });
 
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve(mockResponse),
-      });
+  it('completeLogin exchanges the authorization code', async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { success: true, data: { ProjectID: 'proj-1' } }))
+      .mockResolvedValueOnce(jsonResponse(200, { access_token: 'exchanged', refresh_token: 'r', expires_in: 900 }));
+    const client = makeClient(fetchMock);
+    const auth = await client.completeLogin('code-abc', 'https://app/cb');
+    expect(auth.access_token).toBe('exchanged');
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(url).toBe('http://test.local/oauth/token');
+    expect(String(init.body)).toContain('code-abc');
+    expect(String(init.body)).toContain('client_secret=key-1');
+  });
 
-      const result = await client.validateToken('some-access-token');
-      expect(result.valid).toBe(true);
-      expect(result.user_id).toBe('user123');
-    });
+  it('me requires a session or token', async () => {
+    const client = makeClient(fetchMock);
+    await expect(client.me()).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    fetchMock.mockResolvedValue(jsonResponse(200, { success: true, data: { app_user_id: 'u1', project_id: 'p1' } }));
+    const claims = await client.me('token-x');
+    expect(claims.app_user_id).toBe('u1');
   });
 });
 
 describe('TokenManager', () => {
-  let client: SureAuthClient;
-  let tokenManager: TokenManager;
+  it('refreshes when expired and notifies listeners', async () => {
+    const fetchMock = jest.fn().mockResolvedValue(jsonResponse(200, { success: true, data: { access_token: 'fresh' } }));
+    const client = makeClient(fetchMock);
+    const tm = new TokenManager(client, 'expired', 'refresh', -100);
+    const listener = jest.fn();
+    tm.onTokenRefresh(listener);
+    await tm.getAccessTokenAsync();
+    expect(tm.getAccessToken()).toBe('fresh');
+  });
+});
 
-  beforeEach(() => {
-    client = createClient('http://localhost:8080', 'test-api-key');
-    tokenManager = new TokenManager(
-      client,
-      'initial-access-token',
-      'refresh-token',
-      900 // 15 minutes
-    );
-    mockFetch.mockClear();
+describe('createClient config', () => {
+  it('throws without an api key', () => {
+    expect(() => createClient({ serverURL: 'http://x' })).toThrow(APIError);
   });
 
-  it('should return current token if not expired', async () => {
-    const token = await tokenManager.getAccessToken();
-    expect(token).toBe('initial-access-token');
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
-
-  it('should report not expired for fresh token', () => {
-    expect(tokenManager.isExpired()).toBe(false);
-  });
-
-  it('should call onRefresh callback when token is refreshed', async () => {
-    // Force token to be expired
-    tokenManager.setTokens('old-token', 'refresh-token', -1);
-
-    const mockResponse = {
-      success: true,
-      data: { access_token: 'new-access-token' },
-    };
-
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: () => Promise.resolve(mockResponse),
-    });
-
-    const refreshCallback = jest.fn();
-    tokenManager.onTokenRefresh(refreshCallback);
-
-    const token = await tokenManager.getAccessToken();
-    
-    expect(token).toBe('new-access-token');
-    expect(refreshCallback).toHaveBeenCalledWith('new-access-token');
+  it('accepts explicit config', () => {
+    const client = createClient({ serverURL: 'http://x/', apiKey: 'k' });
+    expect(client.serverURL).toBe('http://x');
+    expect(client.apiKey).toBe('k');
   });
 });

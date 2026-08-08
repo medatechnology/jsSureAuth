@@ -1,128 +1,63 @@
-# SimpleAuth JS
+# @sureauth/js
 
-TypeScript/JavaScript client library for MedaAuth authentication service.
+Official TypeScript client for the **sureAuth** hosted auth service.
+One-line integration: `createClient()` reads your configuration and the
+library handles API-key auth, project scoping, OTP challenges, session
+persistence and the hosted popup login.
 
-## Installation
+## Install
 
 ```bash
-npm install @medatechnology/simpleauth
+npm install @sureauth/js
 ```
 
-## Quick Start
+## Quick start
 
-```typescript
-import { createClient, TokenManager } from '@medatechnology/simpleauth';
+```ts
+import { createClient } from '@sureauth/js';
 
-// Create client
-const client = createClient(
-  'https://auth.example.com',
-  'your-api-key',
-  'your-api-secret' // optional
-);
+const client = createClient(); // reads SUREAUTH_SERVER_URL / SUREAUTH_API_KEY
 
-// Register a new user
-const auth = await client.register({
-  email: 'user@example.com',
-  password: 'securepassword123',
-  username: 'johndoe',
-});
+// One-line sign-in (email/phone/username × password/pin/otp per your project)
+const auth = await client.auth('user@example.com', 'SecurePassword123!');
 
-console.log('User registered:', auth.user.id);
-console.log('Access token:', auth.access_token);
-
-// Login
-const loginResult = await client.login('user@example.com', 'securepassword123');
-console.log('Logged in:', loginResult.user.email);
-
-// Validate token
-const validation = await client.validateToken(loginResult.access_token);
-console.log('Token valid:', validation.valid);
-
-// Refresh token
-const newToken = await client.refreshToken(loginResult.refresh_token);
-console.log('New access token:', newToken);
-
-// Logout
-await client.logout(loginResult.access_token);
-console.log('Logged out');
-```
-
-## Token Manager
-
-For automatic token refresh:
-
-```typescript
-import { createClient, TokenManager } from '@medatechnology/simpleauth';
-
-const client = createClient('https://auth.example.com', 'your-api-key');
-
-// Login first
-const auth = await client.login('user@example.com', 'password');
-
-// Create token manager
-const tokenManager = new TokenManager(
-  client,
-  auth.access_token,
-  auth.refresh_token,
-  auth.expires_in
-);
-
-// Get a valid token (auto-refreshes if expired)
-const token = await tokenManager.getAccessToken();
-
-// Listen for token refresh
-tokenManager.onTokenRefresh((newToken) => {
-  console.log('Token refreshed:', newToken);
-});
-```
-
-## Error Handling
-
-```typescript
-import { createClient, APIError } from '@medatechnology/simpleauth';
-
-try {
-  await client.login('wrong@example.com', 'wrongpassword');
-} catch (error) {
-  if (error.code === 'UNAUTHORIZED') {
-    console.log('Invalid credentials');
-  } else {
-    console.log('Error:', error.message);
-  }
+// Server-driven challenges:
+if (auth.challenges?.some(c => c.type === 'otp_required')) {
+  await client.sendOtp({ identifier: 'user@example.com', purpose: 'login' });
+  const done = await client.verifyOtp('user@example.com', '123456');
 }
+
+// Read the session later (opt-in storage):
+const session = client.restoreSession();
+const me = await client.me(); // uses the stored access token
 ```
 
-## API Reference
+## Hosted popup login
 
-### `SimpleAuthClient`
+```ts
+// Open the sureAuth login page in a popup; resolves when the user signs in.
+const auth = await client.loginWithPopup({ redirectURI: 'https://app.com/auth/callback' });
 
-| Method | Description |
-|--------|-------------|
-| `register(req)` | Register a new user |
-| `login(email, password)` | Login with credentials |
-| `logout(accessToken)` | Invalidate session |
-| `refreshToken(refreshToken)` | Get new access token |
-| `validateToken(accessToken)` | Validate a token |
+// In your callback page (auth/callback), hand the code back to the opener:
+import { handlePopupCallback } from '@sureauth/js';
+handlePopupCallback();
+```
 
-### `TokenManager`
+## Token refresh
 
-| Method | Description |
-|--------|-------------|
-| `getAccessToken()` | Get valid token (auto-refresh) |
-| `isExpired(bufferSeconds?)` | Check if token is expired |
-| `setTokens(access, refresh, expiresIn)` | Update tokens |
-| `onTokenRefresh(callback)` | Set refresh callback |
+```ts
+const tm = new TokenManager(client, auth.access_token!, auth.refresh_token!, auth.expires_in!);
+tm.onTokenRefresh((token) => console.log('refreshed', token));
+await tm.getAccessTokenAsync();
+```
 
-## Renaming This Library
+## Config
 
-If you need to rename this library in the future:
-
-1. **Rename the directory** to your new name
-2. **Update `package.json`**: Change `"name": "@medatechnology/simpleauth"` to your new package name
-3. **Update repository URL** in `package.json`
-4. **Create new GitHub repo** with the new name and push
-
-The npm package name is what users will `npm install`, so choose something memorable!
+| Source | Meaning |
+|--------|---------|
+| `SUREAUTH_SERVER_URL` | Engine URL (default `https://auth.sureauth.app`) |
+| `SUREAUTH_API_KEY` | Your project API key |
+| `createClient({ serverURL, apiKey, storage })` | Explicit config; `storage` (localStorage/sessionStorage) opts into session persistence |
 
 ## License
 

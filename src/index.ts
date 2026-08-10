@@ -6,9 +6,10 @@
  */
 
 export type Challenge = {
-  type: 'phone_required' | 'otp_required' | 'mfa_required' | 'email_verify_required' | string;
+  type: 'phone_required' | 'otp_required' | 'mfa_required' | 'email_verify_required' | 'fields_required' | 'link_consent_required' | string;
   field?: string;
   hint?: string;
+  fields?: string[];
 };
 
 export type User = {
@@ -46,14 +47,18 @@ export type VerifyOTPRequest = { identifier: string; code: string };
 export type CompletePhoneRequest = { email?: string; phone?: string; otp_code?: string };
 
 export type ProjectSettings = {
-  ProjectID: string;
-  IdentifierType: string;
-  CredentialType: string;
-  PinLength: number;
-  OTPChannel: string;
-  AllowRegistration: boolean;
-  AllowGoogleSSO: boolean;
-  CallbackURLs?: string[];
+  project_id: string;
+  identifier_type: string;
+  credential_type: string;
+  pin_length: number;
+  otp_channel: string;
+  allow_registration: boolean;
+  require_email_verify?: boolean;
+  require_phone_verify?: boolean;
+  allow_google_sso: boolean;
+  require_join_consent?: boolean;
+  session_ttl_minutes?: number;
+  callback_urls?: string[];
 };
 
 export type Claims = {
@@ -198,7 +203,7 @@ export class SureAuthClient {
   /** URL of the hosted login page for redirect/popup flows. */
   async loginURL(redirectURI?: string): Promise<string> {
     const s = await this.settings();
-    const params = new URLSearchParams({ client_id: s.ProjectID });
+    const params = new URLSearchParams({ client_id: s.project_id });
     if (redirectURI) params.set('redirect_uri', redirectURI);
     return `${this.serverURL}/oauth/authorize?${params.toString()}`;
   }
@@ -210,7 +215,7 @@ export class SureAuthClient {
       grant_type: 'authorization_code',
       code,
       redirect_uri: redirectURI,
-      client_id: s.ProjectID,
+      client_id: s.project_id,
       client_secret: this.apiKey,
     });
     const resp = await this.fetchImpl(`${this.serverURL}/oauth/token`, {
@@ -294,6 +299,64 @@ export class SureAuthClient {
     }
     this.clearSession();
   }
+
+  /** Start a password reset: metered OTP or a one-time email magic link. */
+  async forgot(req: ForgotRequest): Promise<ForgotResponse> {
+    return this.request<ForgotResponse>('/api/v1/auth/forgot', { method: 'POST', body: JSON.stringify(req) });
+  }
+
+  /** Complete a password reset with the OTP code or the magic-link token. */
+  async reset(req: ResetRequest): Promise<void> {
+    await this.request<unknown>('/api/v1/auth/reset', { method: 'POST', body: JSON.stringify(req) });
+  }
+
+  /** Set a new password (current_password required when one exists). */
+  async changePassword(accessToken: string, req: ChangePasswordRequest): Promise<void> {
+    await this.request<unknown>('/api/v1/auth/change-password', {
+      method: 'POST', body: JSON.stringify(req),
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  }
+
+  /** Verify and update the identity's email or phone (propagates to all apps). */
+  async changeIdentifier(accessToken: string, req: ChangeIdentifierRequest): Promise<void> {
+    await this.request<unknown>('/api/v1/auth/change-identifier', {
+      method: 'POST', body: JSON.stringify(req),
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  }
+
+  /** Remove the Google link (a new password is required when none exists). */
+  async unlinkGoogle(accessToken: string, req: UnlinkGoogleRequest): Promise<void> {
+    await this.request<unknown>('/api/v1/auth/unlink-google', {
+      method: 'POST', body: JSON.stringify(req),
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  }
+
+  /** URL for an explicit Google join (popup/redirect). */
+  async linkGoogle(accessToken: string, redirectURI?: string): Promise<string> {
+    const path = redirectURI ? `/api/v1/auth/link-google?redirect=${encodeURIComponent(redirectURI)}` : '/api/v1/auth/link-google';
+    const out = await this.request<{ url: string }>(path, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return out.url;
+  }
+
+  /** Finish a fields_required challenge (missing phone/pin/password/username). */
+  async completeMembership(req: CompleteMembershipRequest): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/complete-membership', { method: 'POST', body: JSON.stringify(req) });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  /** Consent to linking Google to an existing identity (OTP to the existing email). */
+  async confirmLink(req: ConfirmLinkRequest): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/confirm-link', { method: 'POST', body: JSON.stringify(req) });
+    this.saveSession(auth);
+    return auth;
+  }
 }
 
 /**
@@ -372,3 +435,19 @@ export function createClient(cfg?: Partial<ClientConfig>): SureAuthClient {
 }
 
 export default createClient;
+
+// ---------------------------------------------------------------------------
+// Account management (credentials with sureAuth)
+// ---------------------------------------------------------------------------
+
+export type ForgotRequest = { identifier: string; channel?: 'otp' | 'magic_link' };
+export type ForgotResponse = { delivered_to: string; channel: string; expires_in: number };
+export type ResetRequest = { identifier: string; code?: string; token?: string; new_password: string };
+export type ChangePasswordRequest = { current_password?: string; new_password: string };
+export type ChangeIdentifierRequest = { new_email?: string; new_phone?: string; otp_code: string };
+export type UnlinkGoogleRequest = { new_password?: string };
+export type CompleteMembershipRequest = {
+  email?: string; phone?: string; username?: string;
+  pin?: string; password?: string; otp_code?: string;
+};
+export type ConfirmLinkRequest = { email: string; otp_code: string };

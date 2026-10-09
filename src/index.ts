@@ -6,10 +6,11 @@
  */
 
 export type Challenge = {
-  type: 'phone_required' | 'otp_required' | 'mfa_required' | 'email_verify_required' | 'fields_required' | 'link_consent_required' | string;
+  type: 'phone_required' | 'otp_required' | 'mfa_required' | 'email_verify_required' | 'fields_required' | 'link_consent_required' | 'identity_overlap_prompt' | string;
   field?: string;
   hint?: string;
   fields?: string[];
+  existing_apps?: string[];
 };
 
 export type User = {
@@ -19,6 +20,7 @@ export type User = {
   phone?: string;
   is_active?: boolean;
   is_verified?: boolean;
+  metadata?: string | Record<string, unknown>;
 };
 
 export type AuthResult = {
@@ -39,12 +41,14 @@ export type AuthRequest = {
   password?: string;
   pin?: string;
   otp_code?: string;
+  metadata?: string | Record<string, unknown>;
 };
 
 export type SendOTPRequest = { identifier: string; channel?: 'email' | 'phone'; purpose?: string };
 export type SendOTPResponse = { message_id: string; channel: string; expires_in: number; cost: number; currency: string };
 export type VerifyOTPRequest = { identifier: string; code: string };
 export type CompletePhoneRequest = { email?: string; phone?: string; otp_code?: string };
+export type ConfirmMergeRequest = { identifier: string; otp_code: string; app_user_id?: string };
 
 export type ProjectSettings = {
   project_id: string;
@@ -191,6 +195,22 @@ export class SureAuthClient {
     const auth = await this.request<AuthResult>('/api/v1/auth/complete-phone', { method: 'POST', body: JSON.stringify(req) });
     this.saveSession(auth);
     return auth;
+  }
+  async confirmMerge(req: ConfirmMergeRequest): Promise<AuthResult> {
+    const auth = await this.request<AuthResult>('/api/v1/auth/confirm-merge', { method: 'POST', body: JSON.stringify(req) });
+    this.saveSession(auth);
+    return auth;
+  }
+
+  async updateMetadata(metadata: string | Record<string, unknown>, accessToken?: string): Promise<void> {
+    const metaStr = typeof metadata === 'string' ? metadata : JSON.stringify(metadata);
+    const token = accessToken ?? this.restoreSession()?.access_token;
+    if (!token) throw new APIError('AUTH_REQUIRED', 'updateMetadata requires an access token', 401);
+    await this.request<{ status: string }>('/api/v1/auth/metadata', {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ metadata: metaStr }),
+    });
   }
 
   async settings(): Promise<ProjectSettings> {

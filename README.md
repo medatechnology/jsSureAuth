@@ -1,64 +1,60 @@
 # @sureauth/js
 
-Official TypeScript client for the **sureAuth** hosted auth service.
-One-line integration: `createClient()` reads your configuration and the
-library handles API-key auth, project scoping, OTP challenges, session
-persistence and the hosted popup login.
+> **Official TypeScript & JavaScript client SDK for SureAuth (`/api/v1/*` + `/oauth/*`).**
+> Zero runtime dependencies. Universal (Browser, Node.js, Bun, Deno).
 
-## Install
+---
+
+## 1. Overview & Vision
+
+`@sureauth/js` provides drop-in authentication for web apps, mobile clients, and Node APIs.
+- Eliminates hand-rolling auth forms, popup flows, token refresh, and challenge orchestration.
+- Seamlessly fits into the **Golden Copy** pattern: your application links its user profile data to `app_user_id` / `sub`.
+
+---
+
+## 2. Installation & Quickstart
 
 ```bash
 npm install @sureauth/js
 ```
 
-## Quick start
-
+### Quickstart
 ```ts
 import { createClient } from '@sureauth/js';
 
-const client = createClient(); // reads SUREAUTH_SERVER_URL / SUREAUTH_API_KEY
+// Reads SUREAUTH_SERVER_URL + SUREAUTH_API_KEY from env or accepts config
+const client = createClient({
+  serverURL: 'https://auth.example.com',
+  apiKey: 'sak_live_...',
+});
 
-// One-line sign-in (email/phone/username × password/pin/otp per your project)
-const auth = await client.auth('user@example.com', 'SecurePassword123!');
+// Authenticate user
+const res = await client.login('user@example.com', 'password123');
 
-// Server-driven challenges:
-if (auth.challenges?.some(c => c.type === 'otp_required')) {
-  await client.sendOtp({ identifier: 'user@example.com', purpose: 'login' });
-  const done = await client.verifyOtp('user@example.com', '123456');
+if (res.challenges?.length) {
+  const challenge = res.challenges[0];
+  if (challenge.type === 'identity_overlap_prompt') {
+    // Option C Overlap Prompt: prompt user to merge with OTP
+    console.log(challenge.hint, challenge.existing_apps);
+    const merged = await client.confirmMerge({
+      identifier: 'user@example.com',
+      otp_code: '123456',
+    });
+  }
+} else {
+  console.log('Logged in!', res.user?.id, res.access_token);
 }
-
-// Read the session later (opt-in storage):
-const session = client.restoreSession();
-const me = await client.me(); // uses the stored access token
 ```
 
-## Hosted popup login
+---
 
-```ts
-// Open the sureAuth login page in a popup; resolves when the user signs in.
-const auth = await client.loginWithPopup({ redirectURI: 'https://app.com/auth/callback' });
+## 3. Features
 
-// In your callback page (auth/callback), hand the code back to the opener:
-import { handlePopupCallback } from '@sureauth/js';
-handlePopupCallback();
-```
-
-## Token refresh
-
-```ts
-const tm = new TokenManager(client, auth.access_token!, auth.refresh_token!, auth.expires_in!);
-tm.onTokenRefresh((token) => console.log('refreshed', token));
-await tm.getAccessTokenAsync();
-```
-
-## Config
-
-| Source | Meaning |
-|--------|---------|
-| `SUREAUTH_SERVER_URL` | Engine URL (default `https://auth.sureauth.app`) |
-| `SUREAUTH_API_KEY` | Your project API key |
-| `createClient({ serverURL, apiKey, storage })` | Explicit config; `storage` (localStorage/sessionStorage) opts into session persistence |
-
-## License
-
-MIT
+- **Popup Flow**: `client.loginWithPopup()` handles OIDC popup redirect, authorization code exchange, and token resolution with zero redirects.
+- **Custom Metadata**:
+  ```ts
+  await client.updateMetadata({ role: 'admin', theme: 'dark' });
+  ```
+- **Automatic Token Refresh**: `TokenManager` refreshes access tokens silently before expiration.
+- **Zero Dependencies**: Native `fetch` only, minimal bundle footprint (<10 KB).
